@@ -22,10 +22,10 @@ import static org.apache.iceberg.TableProperties.AVRO_COMPRESSION;
 import static org.apache.iceberg.TableProperties.AVRO_SYNC_INTERVAL_BYTES;
 import static org.apache.iceberg.TableProperties.AVRO_SYNC_INTERVAL_BYTES_DEFAULT;
 import static org.apache.iceberg.TableProperties.DELETE_AVRO_SYNC_INTERVAL_BYTES;
+import static org.apache.iceberg.avro.AvroTestHelpers.readBlockRecordCounts;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -33,8 +33,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import org.apache.avro.file.DataFileConstants;
-import org.apache.avro.file.DataFileReader;
-import org.apache.avro.generic.GenericDatumReader;
 import org.apache.iceberg.Files;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -46,6 +44,8 @@ import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.types.Types;
@@ -54,21 +54,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-public class TestAvroSyncInterval {
+class TestAvroSyncInterval {
   private static final Schema SCHEMA =
       new Schema(
           NestedField.required(1, "id", Types.LongType.get()),
           NestedField.required(2, "data", Types.BinaryType.get()));
 
   private static final int RECORD_BYTES = 40_000;
-  private static final int NUM_RECORDS = 500;
-  private static final int LARGE_SYNC_INTERVAL = 4 * 1024 * 1024;
+  private static final int LARGE_SYNC_INTERVAL = 256 * 1024;
   private static final int MAX_SYNC_INTERVAL = 1 << 30;
 
-  // a block is written once it holds the sync interval: two records by default
-  private static final int DEFAULT_BLOCKS = NUM_RECORDS / 2;
-  private static final int LARGE_BLOCKS =
-      (int) Math.ceil((double) NUM_RECORDS / (LARGE_SYNC_INTERVAL / RECORD_BYTES + 1));
+  // a block ends with the record that fills it up to the sync interval
+  private static final long DEFAULT_BLOCK_RECORDS =
+      AVRO_SYNC_INTERVAL_BYTES_DEFAULT / RECORD_BYTES + 1;
+  private static final long LARGE_BLOCK_RECORDS = LARGE_SYNC_INTERVAL / RECORD_BYTES + 1;
+
+  // a multiple of both, so that every block is full
+  private static final int NUM_RECORDS = (int) (2 * DEFAULT_BLOCK_RECORDS * LARGE_BLOCK_RECORDS);
 
   private static final Map<String, String> LARGE_SYNC_INTERVAL_CONFIG =
       ImmutableMap.of(AVRO_SYNC_INTERVAL_BYTES, String.valueOf(LARGE_SYNC_INTERVAL));
@@ -78,7 +80,7 @@ public class TestAvroSyncInterval {
   private List<Record> records;
 
   @BeforeEach
-  public void createRecords() {
+  void createRecords() {
     Random random = new Random(42);
     GenericRecord record = GenericRecord.create(SCHEMA);
 
@@ -86,75 +88,76 @@ public class TestAvroSyncInterval {
     for (long id = 0; id < NUM_RECORDS; id += 1) {
       byte[] data = new byte[RECORD_BYTES];
       random.nextBytes(data);
-      records.add(record.copy(ImmutableMap.of("id", id, "data", ByteBuffer.wrap(data))));
+      records.add(record.copy("id", id, "data", ByteBuffer.wrap(data)));
     }
   }
 
   @Test
-  public void defaultSyncInterval() throws IOException {
+  void defaultSyncInterval() throws IOException {
     assertThat(AVRO_SYNC_INTERVAL_BYTES_DEFAULT)
         .as("Default should be the Avro default")
         .isEqualTo(DataFileConstants.DEFAULT_SYNC_INTERVAL);
 
-    File file = writeData(ImmutableMap.of());
-
-    assertThat(blockCount(file)).isEqualTo(DEFAULT_BLOCKS);
+    assertBlockRecords(ImmutableMap.of(), DEFAULT_BLOCK_RECORDS, DEFAULT_BLOCK_RECORDS);
   }
 
   @Test
-  public void largerSyncInterval() throws IOException {
-    File file = writeData(LARGE_SYNC_INTERVAL_CONFIG);
-
-    assertThat(blockCount(file)).isEqualTo(LARGE_BLOCKS);
-
-    List<Record> actual;
-    try (AvroIterable<Record> reader =
-        Avro.read(Files.localInput(file))
-            .project(SCHEMA)
-            .createResolvingReader(PlannedDataReader::create)
-            .build()) {
-      actual = Lists.newArrayList(reader);
-    }
-
-    assertThat(actual).isEqualTo(records);
+  void syncInterval() throws IOException {
+    assertBlockRecords(LARGE_SYNC_INTERVAL_CONFIG, LARGE_BLOCK_RECORDS, LARGE_BLOCK_RECORDS);
   }
 
   @Test
-  public void splitsOfLargeBlocks() throws IOException {
-    File file = writeData(LARGE_SYNC_INTERVAL_CONFIG);
+  void deleteSyncInterval() throws IOException {
+    assertBlockRecords(
+        ImmutableMap.of(DELETE_AVRO_SYNC_INTERVAL_BYTES, String.valueOf(LARGE_SYNC_INTERVAL)),
+        DEFAULT_BLOCK_RECORDS,
+        LARGE_BLOCK_RECORDS);
 
-    // 3 splits over 5 blocks, so some splits start and end inside a block
-    long splitSize = file.length() / 3 + 1;
-    List<Long> ids = Lists.newArrayList();
-    for (long start = 0; start < file.length(); start += splitSize) {
+    assertBlockRecords(
+        ImmutableMap.of(
+            AVRO_SYNC_INTERVAL_BYTES,
+            String.valueOf(LARGE_SYNC_INTERVAL),
+            DELETE_AVRO_SYNC_INTERVAL_BYTES,
+            String.valueOf(AVRO_SYNC_INTERVAL_BYTES_DEFAULT)),
+        LARGE_BLOCK_RECORDS,
+        DEFAULT_BLOCK_RECORDS);
+  }
+
+  @Test
+  void splitsOfLargeBlocks() throws IOException {
+    InputFile file = writeData(LARGE_SYNC_INTERVAL_CONFIG);
+
+    // one split fewer than the file has blocks, so that splits start and end inside blocks
+    long numSplits = NUM_RECORDS / LARGE_BLOCK_RECORDS - 1;
+    long splitSize = file.getLength() / numSplits + 1;
+    List<Record> actual = Lists.newArrayList();
+    for (long start = 0; start < file.getLength(); start += splitSize) {
       try (AvroIterable<Record> reader =
-          Avro.read(Files.localInput(file))
+          Avro.read(file)
               .project(SCHEMA)
               .createResolvingReader(PlannedDataReader::create)
               .split(start, splitSize)
               .build()) {
-        reader.forEach(record -> ids.add((Long) record.getField("id")));
+        reader.forEach(actual::add);
       }
     }
 
-    assertThat(ids)
-        .as("Each record should be read by exactly one split")
-        .containsExactlyElementsOf(Lists.transform(records, r -> (Long) r.getField("id")));
+    assertThat(actual).as("Each record should be read by exactly one split").isEqualTo(records);
   }
 
   @Test
-  public void blockBufferIsNotAllocatedUpFront() throws IOException {
+  void blockBufferIsNotAllocatedUpFront() throws IOException {
     // a writer that allocated its block buffer for the sync interval up front would hold about
     // 1 GB, so this opens more writers than the heap could hold that way
     int numWriters = (int) (Runtime.getRuntime().maxMemory() / MAX_SYNC_INTERVAL) + 2;
     Map<String, String> config =
         ImmutableMap.of(AVRO_SYNC_INTERVAL_BYTES, String.valueOf(MAX_SYNC_INTERVAL));
 
-    List<File> files = Lists.newArrayList();
+    List<OutputFile> files = Lists.newArrayList();
     List<FileAppender<Record>> writers = Lists.newArrayList();
     try {
       for (int i = 0; i < numWriters; i += 1) {
-        File file = temp.resolve("max-sync-interval-" + i + ".avro").toFile();
+        OutputFile file = newOutputFile("max-sync-interval-" + i + ".avro");
         files.add(file);
         writers.add(newDataWriter(file, config));
       }
@@ -168,58 +171,21 @@ public class TestAvroSyncInterval {
       }
     }
 
-    assertThat(files).allSatisfy(file -> assertThat(blockCount(file)).isEqualTo(1));
+    assertThat(files)
+        .allSatisfy(
+            file -> assertThat(readBlockRecordCounts(file.toInputFile())).containsExactly(1L));
   }
 
   @Test
-  public void deleteFilesUseDataSyncInterval() throws IOException {
-    assertThat(blockCount(writeEqualityDeletes(LARGE_SYNC_INTERVAL_CONFIG)))
-        .isEqualTo(LARGE_BLOCKS);
-    assertThat(blockCount(writePositionDeletes(LARGE_SYNC_INTERVAL_CONFIG)))
-        .isEqualTo(LARGE_BLOCKS);
-  }
-
-  @Test
-  public void deleteSyncInterval() throws IOException {
-    Map<String, String> config =
-        ImmutableMap.of(
-            AVRO_SYNC_INTERVAL_BYTES,
-            String.valueOf(AVRO_SYNC_INTERVAL_BYTES_DEFAULT),
-            DELETE_AVRO_SYNC_INTERVAL_BYTES,
-            String.valueOf(LARGE_SYNC_INTERVAL));
-
-    assertThat(blockCount(writeEqualityDeletes(config))).isEqualTo(LARGE_BLOCKS);
-    assertThat(blockCount(writePositionDeletes(config))).isEqualTo(LARGE_BLOCKS);
-    assertThat(blockCount(writeData(config)))
-        .as("Data files should not use the delete file sync interval")
-        .isEqualTo(DEFAULT_BLOCKS);
-
-    Map<String, String> inverseConfig =
-        ImmutableMap.of(
-            AVRO_SYNC_INTERVAL_BYTES,
-            String.valueOf(LARGE_SYNC_INTERVAL),
-            DELETE_AVRO_SYNC_INTERVAL_BYTES,
-            String.valueOf(AVRO_SYNC_INTERVAL_BYTES_DEFAULT));
-
-    assertThat(blockCount(writeEqualityDeletes(inverseConfig))).isEqualTo(DEFAULT_BLOCKS);
-    assertThat(blockCount(writePositionDeletes(inverseConfig))).isEqualTo(DEFAULT_BLOCKS);
-    assertThat(blockCount(writeData(inverseConfig))).isEqualTo(LARGE_BLOCKS);
-  }
-
-  @Test
-  public void invalidSyncInterval() {
-    File file = temp.resolve("invalid.avro").toFile();
+  void invalidSyncInterval() {
+    OutputFile file = newOutputFile("invalid.avro");
 
     assertThatThrownBy(() -> newDataWriter(file, ImmutableMap.of(AVRO_SYNC_INTERVAL_BYTES, "31")))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid sync interval: 31 (must be between 32 and 1073741824 bytes)");
 
     assertThatThrownBy(
-            () ->
-                newDataWriter(
-                    file,
-                    ImmutableMap.of(
-                        AVRO_SYNC_INTERVAL_BYTES, String.valueOf(MAX_SYNC_INTERVAL + 1L))))
+            () -> newDataWriter(file, ImmutableMap.of(AVRO_SYNC_INTERVAL_BYTES, "1073741825")))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid sync interval: 1073741825 (must be between 32 and 1073741824 bytes)");
 
@@ -229,31 +195,73 @@ public class TestAvroSyncInterval {
 
     assertThatThrownBy(
             () ->
-                Avro.writeDeletes(Files.localOutput(file))
-                    .createWriterFunc(DataWriter::create)
-                    .rowSchema(SCHEMA)
-                    .withSpec(PartitionSpec.unpartitioned())
-                    .equalityFieldIds(1)
-                    .set(DELETE_AVRO_SYNC_INTERVAL_BYTES, "31")
-                    .buildEqualityWriter())
+                newDeleteWriteBuilder(file, ImmutableMap.of(DELETE_AVRO_SYNC_INTERVAL_BYTES, "31"))
+                    .buildPositionWriter())
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid sync interval: 31 (must be between 32 and 1073741824 bytes)");
 
-    assertThat(file).as("Should fail before the file is created").doesNotExist();
+    assertThat(temp).as("Should fail before the file is created").isEmptyDirectory();
   }
 
-  private File writeData(Map<String, String> config) throws IOException {
-    File file = temp.resolve("data.avro").toFile();
+  private void assertBlockRecords(
+      Map<String, String> config, long dataBlockRecords, long deleteBlockRecords)
+      throws IOException {
+    assertThat(readBlockRecordCounts(writeData(config)))
+        .as("Records per block of a data file")
+        .containsOnly(dataBlockRecords);
+    assertThat(readBlockRecordCounts(writeEqualityDeletes(config)))
+        .as("Records per block of an equality delete file")
+        .containsOnly(deleteBlockRecords);
+    assertThat(readBlockRecordCounts(writePositionDeletes(config)))
+        .as("Records per block of a position delete file")
+        .containsOnly(deleteBlockRecords);
+  }
+
+  private InputFile writeData(Map<String, String> config) throws IOException {
+    OutputFile file = newOutputFile("data.avro");
     try (FileAppender<Record> writer = newDataWriter(file, config)) {
       writer.addAll(records);
     }
 
-    return file;
+    return file.toInputFile();
   }
 
-  private FileAppender<Record> newDataWriter(File file, Map<String, String> config)
+  private InputFile writeEqualityDeletes(Map<String, String> config) throws IOException {
+    OutputFile file = newOutputFile("equality-deletes.avro");
+    try (EqualityDeleteWriter<Record> writer =
+        newDeleteWriteBuilder(file, config)
+            .createWriterFunc(DataWriter::create)
+            .rowSchema(SCHEMA)
+            .equalityFieldIds(1)
+            .buildEqualityWriter()) {
+      writer.write(records);
+    }
+
+    return file.toInputFile();
+  }
+
+  private InputFile writePositionDeletes(Map<String, String> config) throws IOException {
+    OutputFile file = newOutputFile("position-deletes.avro");
+    // a path as long as the data of a record, so that blocks hold as many deletes as records
+    String path = "x".repeat(RECORD_BYTES);
+    PositionDelete<Void> positionDelete = PositionDelete.create();
+    try (PositionDeleteWriter<Void> writer =
+        newDeleteWriteBuilder(file, config).buildPositionWriter()) {
+      for (int pos = 0; pos < NUM_RECORDS; pos += 1) {
+        writer.write(positionDelete.set(path, pos));
+      }
+    }
+
+    return file.toInputFile();
+  }
+
+  private OutputFile newOutputFile(String name) {
+    return Files.localOutput(temp.resolve(name).toFile());
+  }
+
+  private static FileAppender<Record> newDataWriter(OutputFile file, Map<String, String> config)
       throws IOException {
-    return Avro.write(Files.localOutput(file))
+    return Avro.write(file)
         .schema(SCHEMA)
         .createWriterFunc(DataWriter::create)
         .set(AVRO_COMPRESSION, "uncompressed")
@@ -262,57 +270,12 @@ public class TestAvroSyncInterval {
         .build();
   }
 
-  private File writeEqualityDeletes(Map<String, String> config) throws IOException {
-    File file = temp.resolve("equality-deletes.avro").toFile();
-    EqualityDeleteWriter<Record> writer =
-        Avro.writeDeletes(Files.localOutput(file))
-            .createWriterFunc(DataWriter::create)
-            .overwrite()
-            .rowSchema(SCHEMA)
-            .withSpec(PartitionSpec.unpartitioned())
-            .equalityFieldIds(1)
-            .set(AVRO_COMPRESSION, "uncompressed")
-            .setAll(config)
-            .buildEqualityWriter();
-
-    try (writer) {
-      writer.write(records);
-    }
-
-    return file;
-  }
-
-  private File writePositionDeletes(Map<String, String> config) throws IOException {
-    File file = temp.resolve("position-deletes.avro").toFile();
-    PositionDeleteWriter<Record> writer =
-        Avro.writeDeletes(Files.localOutput(file))
-            .createWriterFunc(DataWriter::create)
-            .overwrite()
-            .rowSchema(SCHEMA)
-            .withSpec(PartitionSpec.unpartitioned())
-            .set(AVRO_COMPRESSION, "uncompressed")
-            .setAll(config)
-            .buildPositionWriter();
-
-    PositionDelete<Record> positionDelete = PositionDelete.create();
-    try (writer) {
-      for (int pos = 0; pos < records.size(); pos += 1) {
-        writer.write(positionDelete.set("file.avro", pos, records.get(pos)));
-      }
-    }
-
-    return file;
-  }
-
-  private static int blockCount(File file) throws IOException {
-    int blocks = 0;
-    try (DataFileReader<Object> reader = new DataFileReader<>(file, new GenericDatumReader<>())) {
-      while (reader.hasNext()) {
-        reader.nextBlock();
-        blocks += 1;
-      }
-    }
-
-    return blocks;
+  private static Avro.DeleteWriteBuilder newDeleteWriteBuilder(
+      OutputFile file, Map<String, String> config) {
+    return Avro.writeDeletes(file)
+        .withSpec(PartitionSpec.unpartitioned())
+        .set(AVRO_COMPRESSION, "uncompressed")
+        .setAll(config)
+        .overwrite();
   }
 }

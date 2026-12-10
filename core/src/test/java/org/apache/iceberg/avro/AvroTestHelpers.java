@@ -29,9 +29,12 @@ import java.util.Map;
 import org.apache.avro.JsonProperties;
 import org.apache.avro.Schema;
 import org.apache.avro.file.DataFileReader;
+import org.apache.avro.file.DataFileStream;
 import org.apache.avro.file.SeekableFileInput;
 import org.apache.avro.generic.GenericData.Record;
 import org.apache.avro.generic.GenericDatumReader;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.variants.Variant;
@@ -176,6 +179,20 @@ public class AvroTestHelpers {
         new DataFileReader<>(new SeekableFileInput(file), new GenericDatumReader<>())) {
       return reader.getMetaString("avro.codec");
     }
+  }
+
+  /** Reads the number of records in each block of an Avro data file. */
+  public static List<Long> readBlockRecordCounts(InputFile file) throws IOException {
+    List<Long> counts = Lists.newArrayList();
+    try (DataFileStream<?> reader =
+        new DataFileStream<>(file.newStream(), new GenericDatumReader<>())) {
+      while (reader.hasNext()) {
+        counts.add(reader.getBlockCount());
+        reader.nextBlock();
+      }
+    }
+
+    return counts;
   }
 
   public static boolean hasIds(Schema schema) {

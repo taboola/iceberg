@@ -115,10 +115,8 @@ class AvroFileAppender<D> implements FileAppender<D> {
       writer.setMeta(entry.getKey(), entry.getValue());
     }
 
-    // The sync interval is set after create() on purpose: create() allocates the block buffer at
-    // 1.25x the interval in effect at that time, and the buffer grows when a block needs more.
-    // Setting a large interval first would make every open writer hold that much memory, however
-    // little it writes.
+    // set the sync interval after create(): create() allocates the block buffer for the interval
+    // in effect, and the buffer grows on demand, so a writer holds only what its blocks need
     return writer.create(schema, stream).setSyncInterval(syncInterval);
   }
 }
