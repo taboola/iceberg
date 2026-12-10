@@ -22,8 +22,11 @@ import static org.apache.iceberg.TableProperties.AVRO_COMPRESSION;
 import static org.apache.iceberg.TableProperties.AVRO_COMPRESSION_DEFAULT;
 import static org.apache.iceberg.TableProperties.AVRO_COMPRESSION_LEVEL;
 import static org.apache.iceberg.TableProperties.AVRO_COMPRESSION_LEVEL_DEFAULT;
+import static org.apache.iceberg.TableProperties.AVRO_SYNC_INTERVAL_BYTES;
+import static org.apache.iceberg.TableProperties.AVRO_SYNC_INTERVAL_BYTES_DEFAULT;
 import static org.apache.iceberg.TableProperties.DELETE_AVRO_COMPRESSION;
 import static org.apache.iceberg.TableProperties.DELETE_AVRO_COMPRESSION_LEVEL;
+import static org.apache.iceberg.TableProperties.DELETE_AVRO_SYNC_INTERVAL_BYTES;
 
 import java.io.IOException;
 import java.util.List;
@@ -68,6 +71,7 @@ import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.util.ArrayUtil;
+import org.apache.iceberg.util.PropertyUtil;
 
 public class Avro {
   private Avro() {}
@@ -211,16 +215,29 @@ public class Avro {
           file,
           writerFunc,
           codec,
+          context.syncInterval(),
           metadata,
           metricsConfig,
           overwrite);
     }
 
     static class Context {
-      private final CodecFactory codec;
+      // the range of sync intervals that Avro's DataFileWriter accepts
+      private static final int MIN_SYNC_INTERVAL = 32;
+      private static final int MAX_SYNC_INTERVAL = 1 << 30;
 
-      private Context(CodecFactory codec) {
+      private final CodecFactory codec;
+      private final int syncInterval;
+
+      private Context(CodecFactory codec, int syncInterval) {
+        Preconditions.checkArgument(
+            syncInterval >= MIN_SYNC_INTERVAL && syncInterval <= MAX_SYNC_INTERVAL,
+            "Invalid sync interval: %s (must be between %s and %s bytes)",
+            syncInterval,
+            MIN_SYNC_INTERVAL,
+            MAX_SYNC_INTERVAL);
         this.codec = codec;
+        this.syncInterval = syncInterval;
       }
 
       static Context dataContext(Map<String, String> config) {
@@ -229,7 +246,11 @@ public class Avro {
             config.getOrDefault(AVRO_COMPRESSION_LEVEL, AVRO_COMPRESSION_LEVEL_DEFAULT);
         CodecFactory codec = toCodec(codecAsString, compressionLevel);
 
-        return new Context(codec);
+        int syncInterval =
+            PropertyUtil.propertyAsInt(
+                config, AVRO_SYNC_INTERVAL_BYTES, AVRO_SYNC_INTERVAL_BYTES_DEFAULT);
+
+        return new Context(codec, syncInterval);
       }
 
       static Context deleteContext(Map<String, String> config) {
@@ -242,7 +263,11 @@ public class Avro {
         CodecFactory codec =
             codecAsString != null ? toCodec(codecAsString, compressionLevel) : dataContext.codec();
 
-        return new Context(codec);
+        int syncInterval =
+            PropertyUtil.propertyAsInt(
+                config, DELETE_AVRO_SYNC_INTERVAL_BYTES, dataContext.syncInterval());
+
+        return new Context(codec, syncInterval);
       }
 
       private static CodecFactory toCodec(String codecAsString, String compressionLevel) {
@@ -283,6 +308,10 @@ public class Avro {
 
       CodecFactory codec() {
         return codec;
+      }
+
+      int syncInterval() {
+        return syncInterval;
       }
     }
   }
